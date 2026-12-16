@@ -1,322 +1,1330 @@
-
 import streamlit as st
-import re
-import math
-from collections import Counter
-
-from groq import Groq
-from pypdf import PdfReader
-
-# ==================================
-# 1. PAGE CONFIGURATION
-# ==================================
 
 st.set_page_config(
-    page_title="Context Window RAG",
-    page_icon="🤖"
+    page_title="AI",
+    page_icon="✦",
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
 
-st.title("Context Window + RAG Chatbot")
-st.write("Upload PDF and ask questions.")
+st.markdown("""
+<style>
 
-# ==================================
-# 2. CONFIGURATION
-# ==================================
+.stApp {
+    background-color: #111827;
+    color: white;
+}
 
-MODEL = "openai/gpt-oss-120b"
+.stMarkdown p, .stMarkdown li {
+    color: white !important;
+}
 
-CHUNK_SIZE = 500
-CHUNK_OVERLAP = 100
+h1, h2, h3 {
+    color: #60A5FA !important;
+}
 
-MAX_CONTEXT_CHARS = 12000
-MAX_HISTORY_MESSAGES = 6
+[data-testid="stChatMessage"] {
+    background-color: #17243A;
+    color: white;
+    border-radius: 12px;
+}
 
-# ==================================
-# 3. API KEY
-# ==================================
+.stMarkdown a {
+    color: #38BDF8 !important;
+}
 
-api_key = st.sidebar.text_input(
-    "Enter Groq API Key",
-    type="password"
-)
+/* Sidebar Background */
+[data-testid="stSidebar"] {
+    background-color: #1E293B !important;
+}
 
-# ==================================
-# 4. TEXT EXTRACTION
-# ==================================
+/* Chat Message Background */
+[data-testid="stChatMessage"] {
+    background-color: #263449 !important;
+    border: 1px solid #475569 !important;
+    border-radius: 12px !important;
+    padding: 15px !important;
+}
 
-def extract_text(file):
+/* Chat Input */
+[data-testid="stChatInput"] {
+    background-color: #263449 !important;
+    border-radius: 12px !important;
+}
 
-    reader = PdfReader(file)
+/* ===== BUTTON STYLING ===== */
 
-    text = ""
+.stButton > button {
+    background-color: #2563EB !important;
+    color: #FFFFFF !important;
+    border: none !important;
+    border-radius: 10px !important;
+    padding: 10px 20px !important;
+    font-weight: 600 !important;
+    transition: 0.3s ease;
+}
 
-    for page in reader.pages:
+/* Button Hover */
+.stButton > button:hover {
+    background-color: #1D4ED8 !important;
+    color: #FFFFFF !important;
+    border: 1px solid #60A5FA !important;
+}
 
-        content = page.extract_text()
+/* Chat Send Button */
+[data-testid="stChatInput"] button {
+    background-color: #2563EB !important;
+    color: white !important;
+}
 
-        if content:
-            text += content + "\n"
+/* ===== CHAT INPUT STYLING ===== */
 
-    return text
+[data-testid="stChatInput"] textarea {
+    background-color: #1E293B !important;
+    color: #FFFFFF !important;
+    border: 1px solid #60A5FA !important;
+    border-radius: 12px !important;
+    caret-color: #FFFFFF !important;
+}
 
-# ==================================
-# 5. TEXT CHUNKING
-# ==================================
+[data-testid="stChatInput"] textarea::placeholder {
+    color: #CBD5E1 !important;
+}
 
-def split_text(text):
+/* Input Focus */
+[data-testid="stChatInput"]:focus-within {
+    border-color: #38BDF8 !important;
+}
 
-    chunks = []
+/* Selection */
+::selection {
+    background-color: #2563EB;
+    color: white;
+}
+</style>
+""", unsafe_allow_html=True)
+import chromadb
+import os
+import hashlib
+import numpy as np
+import sqlite3
+import uuid
+from tavily import TavilyClient
 
-    start = 0
+from io import BytesIO
+from docx import Document
+from pypdf import PdfReader
+from groq import Groq
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from dotenv import load_dotenv
+from datetime import datetime
 
-    while start < len(text):
 
-        end = start + CHUNK_SIZE
+# CHAT HISTORY DATABASE
 
-        chunk = text[start:end]
+def init_chat_database():
+    conn = sqlite3.connect("aurix_chat_history.db")
+    cursor = conn.cursor()
 
-        if chunk.strip():
-            chunks.append(chunk)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS chats (
+            chat_id TEXT PRIMARY KEY,
+            title TEXT,
+            created_at TEXT
+        )
+    """)
 
-        start += CHUNK_SIZE - CHUNK_OVERLAP
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT,
+            role TEXT,
+            content TEXT,
+            timestamp TEXT
+        )
+    """)
 
-    return chunks
+    conn.commit()
+    conn.close()
 
-# ==================================
-# 6. TOKENIZATION
-# ==================================
 
-def tokenize(text):
+init_chat_database()
 
-    return re.findall(
-        r"\b[a-zA-Z0-9]+\b",
-        text.lower()
+
+def create_new_chat(title="New Chat"):
+    chat_id = str(uuid.uuid4())
+
+    conn = sqlite3.connect("aurix_chat_history.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "INSERT INTO chats VALUES (?, ?, ?)",
+        (
+            chat_id,
+            title,
+            datetime.now().strftime("%d-%m-%Y %I:%M %p")
+        )
     )
 
-# ==================================
-# 7. CREATE VECTOR STORE
-# ==================================
+    conn.commit()
+    conn.close()
 
-def create_vector_store(chunks):
+    return chat_id
 
-    vectors = []
 
-    for chunk in chunks:
+def ensure_chat_exists(chat_id, title="New Chat"):
+    conn = sqlite3.connect("aurix_chat_history.db")
+    cursor = conn.cursor()
 
-        words = Counter(tokenize(chunk))
+    cursor.execute(
+        "INSERT OR IGNORE INTO chats (chat_id, title, created_at) VALUES (?, ?, ?)",
+        (
+            chat_id,
+            title,
+            datetime.now().strftime("%d-%m-%Y %I:%M %p")
+        )
+    )
 
-        vectors.append(words)
+    conn.commit()
+    conn.close()
 
-    return vectors
 
-# ==================================
-# 8. RETRIEVE RELEVANT CONTEXT
-# ==================================
+def update_chat_title(chat_id, title):
+    ensure_chat_exists(chat_id, title)
+    conn = sqlite3.connect("aurix_chat_history.db")
+    cursor = conn.cursor()
 
-def retrieve_context(query):
+    cursor.execute(
+        "UPDATE chats SET title = ? WHERE chat_id = ?",
+        (title, chat_id)
+    )
 
-    query_words = set(tokenize(query))
+    conn.commit()
+    conn.close()
 
-    vectors = st.session_state.index
-    chunks = st.session_state.chunks
 
-    scores = []
+def save_chat_message(chat_id, role, content, timestamp):
+    ensure_chat_exists(chat_id)
+    conn = sqlite3.connect("aurix_chat_history.db")
+    cursor = conn.cursor()
 
-    for vector in vectors:
+    cursor.execute(
+        """INSERT INTO messages
+        (chat_id, role, content, timestamp)
+        VALUES (?, ?, ?, ?)""",
+        (chat_id, role, content, timestamp)
+    )
 
-        overlap = query_words.intersection(
-            vector.keys()
+    conn.commit()
+    conn.close()
+
+
+def load_chat_messages(chat_id):
+    conn = sqlite3.connect("aurix_chat_history.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT role, content, timestamp
+        FROM messages
+        WHERE chat_id = ?
+        ORDER BY id ASC
+        """,
+        (chat_id,)
+    )
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    messages = []
+
+    for row in rows:
+        messages.append({
+            "role": row[0],
+            "content": row[1],
+            "timestamp": row[2],
+            "sources": []
+        })
+
+    return messages
+
+
+def get_chat_history():
+    conn = sqlite3.connect("aurix_chat_history.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT chats.chat_id, chats.title, chats.created_at
+        FROM chats
+        WHERE EXISTS (
+            SELECT 1 FROM messages
+            WHERE messages.chat_id = chats.chat_id
+        )
+        ORDER BY chats.rowid DESC
+        """
+    )
+
+    chats = cursor.fetchall()
+    conn.close()
+
+    return chats
+
+
+def delete_chat(chat_id):
+    conn = sqlite3.connect("aurix_chat_history.db")
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "DELETE FROM messages WHERE chat_id = ?", (chat_id,)
+    )
+
+    cursor.execute(
+        "DELETE FROM chats WHERE chat_id = ?", (chat_id,)
+    )
+
+    conn.commit()
+    conn.close()
+
+
+# ==========================================
+# 1. PAGE CONFIGURATION
+# ==========================================
+
+load_dotenv()
+
+
+# ==========================================
+# 2. AI - PROFESSIONAL UI DESIGN
+# ==========================================
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+.stApp {
+    background-color: #FFFFFF !important;
+    color: #000000 !important;
+    font-family: 'Inter', sans-serif;
+}
+
+.stApp p, .stApp span, .stApp label, .stApp li,
+.stMarkdown, .stMarkdown p {
+    color: #111111 !important;
+}
+
+h1, h2, h3, h4 {
+    color: #000000 !important;
+}
+
+section[data-testid="stSidebar"] {
+    background-color: #F1F5F9 !important;
+}
+
+section[data-testid="stSidebar"] * {
+    color: #000000 !important;
+}
+
+[data-testid="stChatMessage"] {
+    background-color: #F1F5F9 !important;
+    border: 1px solid #CBD5E1 !important;
+    color: #000000 !important;
+}
+
+.stTextInput input,
+.stTextArea textarea,
+[data-testid="stChatInput"] textarea {
+    background-color: #FFFFFF !important;
+    color: #000000 !important;
+    border: 2px solid #64748B !important;
+}
+
+.stButton button {
+    background-color: #1D4ED8 !important;
+    color: #FFFFFF !important;
+}
+
+a {
+    color: #0000CC !important;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# ==========================================
+# 3. MAIN HEADER
+# ==========================================
+
+st.markdown("""
+<div class="hero-title">
+    AI
+</div>
+
+<div class="hero-subtitle">
+    INTELLIGENT DOCUMENT ASSISTANT
+    &nbsp; • &nbsp; POWERED BY RAG
+</div>
+""", unsafe_allow_html=True)
+
+
+# ==========================================
+# 4. GROQ API CONNECTION
+# ==========================================
+
+api_key = os.getenv("GROQ_API_KEY")
+
+if not api_key:
+    st.error(
+        "GROQ_API_KEY not found. "
+        "Please add your API key to the .env file."
+    )
+    st.stop()
+
+client = Groq(api_key=api_key)
+
+
+# TAVILY WEB SEARCH CONNECTION
+
+tavily_api_key = os.getenv("TAVILY_API_KEY")
+
+if not tavily_api_key:
+    st.error("TAVILY_API_KEY not found in .env file.")
+    st.stop()
+
+tavily_client = TavilyClient(
+    api_key=tavily_api_key
+)
+
+
+
+# ==========================================
+# 6. DOCUMENT TEXT EXTRACTION
+# ==========================================
+
+def extract_text(filename, file_bytes):
+
+    filename = filename.lower()
+
+    # PDF extraction
+
+    if filename.endswith(".pdf"):
+
+        reader = PdfReader(
+            BytesIO(file_bytes)
         )
 
-        score = sum(
-            1 + math.log(count)
-            for word, count in vector.items()
-            if word in overlap
+        text = ""
+
+        for page in reader.pages:
+
+            text += (
+                page.extract_text() or ""
+            ) + "\n"
+
+        return text
+
+    # DOCX extraction
+
+    elif filename.endswith(".docx"):
+
+        doc = Document(
+            BytesIO(file_bytes)
         )
 
-        scores.append(score)
+        return "\n".join(
+            paragraph.text
+            for paragraph in doc.paragraphs
+        )
 
-    top_indices = sorted(
-        range(len(scores)),
-        key=lambda i: scores[i],
-        reverse=True
-    )[:4]
+    # TXT extraction
+
+    elif filename.endswith(".txt"):
+
+        return file_bytes.decode(
+            "utf-8",
+            errors="ignore"
+        )
+
+    return ""
+
+
+# ==========================================
+# 7. DOCUMENT CHUNKING AND FAISS DATABASE
+# ==========================================
+
+@st.cache_resource
+def build_vector_database(files_data):
+
+    documents = []
+    all_chunks = []
+
+    for filename, file_bytes in files_data:
+
+        text = extract_text(filename, file_bytes)
+
+        if text.strip():
+            documents.append({
+                "filename": filename,
+                "text": text
+            })
+
+    if not documents:
+        raise ValueError("No readable text found.")
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=500,
+        chunk_overlap=50
+    )
+
+    for doc in documents:
+
+        doc_chunks = splitter.split_text(doc["text"])
+
+        for chunk in doc_chunks:
+
+            all_chunks.append({
+                "filename": doc["filename"],
+                "text": chunk
+            })
+
+    if not all_chunks:
+        raise ValueError("Document chunking failed.")
+
+    client = chromadb.PersistentClient(
+        path="./metadata_db"
+    )
+
+    try:
+        client.delete_collection("documents")
+    except Exception:
+        pass
+
+    collection = client.create_collection(
+        name="documents"
+    )
+
+    collection.add(
+        ids=[str(i) for i in range(len(all_chunks))],
+        documents=[item["text"] for item in all_chunks],
+        metadatas=[
+            {"filename": item["filename"]}
+            for item in all_chunks
+        ]
+    )
+
+    return collection, all_chunks, len(documents)
+
+
+# ==========================================
+# 8. DOCUMENT RETRIEVAL
+# ==========================================
+def retrieve_documents(query, collection, chunks):
+
+    results = collection.query(
+        query_texts=[query],
+        n_results=min(3, len(chunks))
+    )
+
+    retrieved = []
+
+    if results["documents"]:
+
+        for i, text in enumerate(results["documents"][0]):
+
+            retrieved.append({
+                "filename": results["metadatas"][0][i]["filename"],
+                "text": text
+            })
+
+    return retrieved
+
+
+# ==========================================
+# WEB SEARCH FUNCTION
+# ==========================================
+
+def web_search(query):
+
+    response = tavily_client.search(
+        query=str(query).strip(),
+        max_results=5
+    )
+
+    search_results = []
+
+    for result in response.get("results", []):
+
+        search_results.append({
+            "title": result.get("title", ""),
+            "url": result.get("url", ""),
+            "content": result.get("content", "")
+        })
+
+    return search_results
+
+
+def search_images(query):
+    images = []
+
+    # Primary: Tavily Image Search
+    try:
+        response = tavily_client.search(
+            query=str(query).strip(),
+            max_results=8,
+            include_images=True
+        )
+
+        images = response.get("images", [])
+
+    except Exception as e:
+        print("Tavily image search failed:", e)
+
+    # Fallback: Wikimedia Commons
+    if not images:
+        try:
+            import requests
+
+            url = "https://commons.wikimedia.org/w/api.php"
+
+            params = {
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrnamespace": 6,
+                "gsrlimit": 8,
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "iiurlwidth": 600,
+                "format": "json"
+            }
+
+            response = requests.get(
+                url, params=params, timeout=15
+            )
+
+            data = response.json()
+
+            pages = data.get("query", {}).get("pages", {})
+
+            for page in pages.values():
+                info = page.get("imageinfo", [])
+
+                if info:
+                    images.append(
+                        info[0].get("thumburl")
+                        or info[0].get("url")
+                    )
+
+        except Exception as e:
+            print("Fallback image search failed:", e)
+
+    return images
+
+
+# ==========================================
+# WEB AI CHATBOT
+# ==========================================
+
+def web_chatbot(query):
+
+    results = web_search(query)
+
+    if not results:
+        response = client.chat.completions.create(
+            model="openai/gpt-oss-120b",
+            messages=[
+                {
+                    "role": "system",
+                    "content": """
+                    You are AI, a helpful general AI assistant.
+                    Answer general knowledge questions clearly.
+                    Use simple language.
+                    If uncertain, mention it.
+                    """
+                },
+                {
+                    "role": "user",
+                    "content": query
+                }
+            ],
+            temperature=0.2
+        )
+
+        return response.choices[0].message.content, []
 
     context = ""
 
-    for idx in top_indices:
+    for i, result in enumerate(results, 1):
+        context += f"""
+Source {i}
+Title: {result['title']}
+URL: {result['url']}
+Content: {result['content']}
+"""
 
-        if scores[idx] == 0:
-            continue
+    response = client.chat.completions.create(
+        model="openai/gpt-oss-120b",
+        messages=[
+            {
+                "role": "system",
+                "content": """
+                You are AI, an intelligent research assistant.
+                Answer using the provided internet search results.
+                Do not invent facts.
+                Use simple language.
+                Mention dates when relevant.
+                """
+            },
+            {
+                "role": "user",
+                "content": f"""
+                Question: {query}
 
-        chunk = chunks[idx]
-
-        if len(context) + len(chunk) <= MAX_CONTEXT_CHARS:
-            context += chunk + "\n\n"
-
-    return context
-
-# ==================================
-# 9. SESSION STATE
-# ==================================
-
-if "chunks" not in st.session_state:
-    st.session_state.chunks = []
-
-if "index" not in st.session_state:
-    st.session_state.index = None
-
-if "history" not in st.session_state:
-    st.session_state.history = []
-
-# ==================================
-# 10. PDF UPLOAD
-# ==================================
-
-uploaded_file = st.file_uploader(
-    "Upload PDF",
-    type=["pdf"]
-)
-
-if uploaded_file:
-
-    if st.button("Process PDF"):
-
-        with st.spinner("Processing PDF..."):
-
-            try:
-
-                text = extract_text(uploaded_file)
-
-                if not text.strip():
-
-                    st.error(
-                        "No readable text found in PDF."
-                    )
-
-                else:
-
-                    chunks = split_text(text)
-
-                    vectors = create_vector_store(chunks)
-
-                    st.session_state.chunks = chunks
-                    st.session_state.index = vectors
-                    st.session_state.history = []
-
-                    st.success(
-                        "PDF processed successfully!"
-                    )
-
-                    st.write(
-                        "Total Chunks:",
-                        len(chunks)
-                    )
-
-            except Exception as e:
-
-                st.error(f"PDF Error: {e}")
-
-# ==================================
-# 11. CHATBOT
-# ==================================
-
-if st.session_state.index is not None:
-
-    user_query = st.chat_input(
-        "Ask anything about your PDF..."
+                Search Results:
+                {context}
+                """
+            }
+        ],
+        temperature=0.2
     )
 
-    if user_query:
+    answer = response.choices[0].message.content
 
-        st.chat_message("user").write(
-            user_query
+    sources = [
+        {"title": r["title"], "url": r["url"]}
+        for r in results
+    ]
+
+    return answer, sources
+# ==========================================
+# 10. SESSION STATE INITIALIZATION
+# ==========================================
+
+if "active_chat_id" not in st.session_state:
+    st.session_state.active_chat_id = str(uuid.uuid4())
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+if "document_signature" not in st.session_state:
+    st.session_state.document_signature = None
+
+
+# ==========================================
+# 11. SIDEBAR DESIGN
+# ==========================================
+
+with st.sidebar:
+
+    st.divider()
+
+    st.markdown("### 💬 Chat Management")
+
+    if st.button("🗑️ Clear Chat", use_container_width=True):
+        st.session_state.active_chat_id = str(uuid.uuid4())
+        st.session_state.messages = []
+        st.rerun()
+
+    st.divider()
+    st.markdown("### 💬 Chat History")
+
+    if st.button("➕ New Chat", use_container_width=True):
+        st.session_state.active_chat_id = str(uuid.uuid4())
+        st.session_state.messages = []
+        st.rerun()
+
+    chat_history = get_chat_history()
+
+    if chat_history:
+        chat_labels = {
+            chat[0]: f"{chat[1]} - {chat[2]}"
+            for chat in chat_history
+        }
+        chat_ids = [chat[0] for chat in chat_history]
+
+        if (
+            "selected_chat_id" not in st.session_state
+            or st.session_state.selected_chat_id not in chat_labels
+        ):
+            st.session_state.selected_chat_id = chat_ids[0]
+
+        selected_chat_id = st.selectbox(
+            "Previous Chats",
+            options=chat_ids,
+            format_func=lambda cid: chat_labels[cid],
+            key="selected_chat_id"
         )
 
-        if not api_key:
+        if st.button("📂 Open Chat", use_container_width=True):
+            st.session_state.active_chat_id = selected_chat_id
+            st.session_state.messages = load_chat_messages(selected_chat_id)
+            st.rerun()
 
-            st.error(
-                "Please enter Groq API Key."
+        if st.button("🗑️ Delete Chat", use_container_width=True):
+            delete_chat(selected_chat_id)
+
+            if st.session_state.active_chat_id == selected_chat_id:
+                st.session_state.active_chat_id = str(uuid.uuid4())
+                st.session_state.messages = []
+
+            st.session_state.pop("selected_chat_id", None)
+            st.rerun()
+
+    st.markdown("""
+    <div class="brand-title">
+        ✦ AI
+    </div>
+
+    <div class="brand-caption">
+        DOCUMENT INTELLIGENCE
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.divider()
+
+    st.markdown("### 📂 Document Library")
+
+    st.caption(
+        "Upload your documents to begin."
+    )
+
+    uploaded_files = st.file_uploader(
+
+        "Choose your documents",
+
+        type=[
+            "pdf",
+            "docx",
+            "txt"
+        ],
+
+        accept_multiple_files=True,
+
+        help="Supported formats: PDF, DOCX and TXT"
+
+    )
+
+    st.divider()
+
+    st.markdown("### ⚙️ System Information")
+
+    st.markdown("""
+    **AI Model:** Groq
+
+    **Embedding Model:** MiniLM
+
+    **Vector Database:** FAISS
+
+    **Architecture:** RAG
+    """)
+
+    st.divider()
+
+    st.markdown("""
+    <div class="footer">
+        AI<br>
+        Intelligent Document Assistant
+    </div>
+    """, unsafe_allow_html=True)
+
+
+# ==========================================
+# 12. DOCUMENT PROCESSING
+# ==========================================
+
+if uploaded_files:
+
+    files_data = tuple(
+        sorted(
+            [
+                (
+                    file.name,
+                    file.getvalue()
+                )
+                for file in uploaded_files
+            ],
+            key=lambda x: x[0]
+        )
+    )
+
+    # Document signature
+
+    signature = hashlib.sha256(
+        b"".join(
+            filename.encode("utf-8") + file_bytes
+            for filename, file_bytes in files_data
+        )
+    ).hexdigest()
+
+    # Reset chat if documents change
+
+    if (
+        st.session_state.document_signature
+        != signature
+    ):
+
+        st.session_state.document_signature = signature
+
+        if st.session_state.messages:
+            st.session_state.active_chat_id = str(uuid.uuid4())
+            st.session_state.messages = []
+
+    try:
+
+        with st.spinner(
+            "AI is processing your documents..."
+        ):
+
+            collection, chunks, total_documents = build_vector_database(
+                files_data
             )
 
-        else:
+        st.success(
+            "Your documents are successfully processed!"
+        )
 
-            try:
+        # ==========================================
+        # 13. DASHBOARD
+        # ==========================================
 
-                client = Groq(api_key=api_key)
+        st.markdown("### Your Workspace")
 
-                context = retrieve_context(
-                    user_query
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+
+            st.markdown(f"""
+            <div class="info-card">
+                <h4>DOCUMENTS UPLOADED</h4>
+                <p>{total_documents}</p>
+            </div>
+            """, unsafe_allow_html=True)
+
+        with col2:
+
+            st.markdown(f"""
+            <div class="info-card">
+                <h4>TEXT CHUNKS</h4>
+                <p>{len(chunks)}</p>
+            </div>
+            """, unsafe_allow_html=True)
+
+        with col3:
+
+            st.markdown("""
+            <div class="info-card">
+                <h4>AI STATUS</h4>
+                <p>● Online</p>
+            </div>
+            """, unsafe_allow_html=True)
+
+        st.markdown("---")
+
+        # ==========================================
+        # 14. CHAT INTERFACE
+        # ==========================================
+
+        st.markdown(
+            "### 💬 Chat with your Documents"
+        )
+
+        st.caption(
+            "Ask questions and get intelligent answers "
+            "from your uploaded files."
+        )
+
+        # Display previous messages
+
+        for message in st.session_state.messages:
+
+            with st.chat_message(
+                message["role"]
+            ):
+
+                st.markdown(
+                    message["content"]
                 )
 
-                messages = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a helpful RAG assistant. "
-                            "Answer using the provided document context. "
-                            "If the answer is unavailable in the document, "
-                            "say that clearly. Do not invent information."
+                if (
+                    message["role"] == "assistant"
+                    and message.get("sources")
+                ):
+
+                    st.caption(
+                        "📄 Sources: "
+                        + ", ".join(
+                            message["sources"]
                         )
-                    }
-                ]
+                    )
 
-                messages.extend(
-                    st.session_state.history[
-                        -MAX_HISTORY_MESSAGES:
-                    ]
+        # Chat input
+
+        question = st.chat_input(
+            "Ask anything about your documents..."
+        )
+
+        if question:
+
+            # Display user message
+
+            user_timestamp = datetime.now().strftime("%d-%m-%Y %I:%M %p")
+
+            st.session_state.messages.append({
+                "role": "user",
+                "content": question,
+                "timestamp": user_timestamp
+            })
+
+            if len(st.session_state.messages) == 1:
+                update_chat_title(
+                    st.session_state.active_chat_id,
+                    question[:35]
                 )
 
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        "Document Context:\n"
-                        + context
-                        + "\nQuestion:\n"
-                        + user_query
-                    )
-                })
+            save_chat_message(
+                st.session_state.active_chat_id,
+                "user",
+                question,
+                user_timestamp
+            )
 
-                with st.spinner("Generating answer..."):
+            with st.chat_message("user"):
 
-                    response = client.chat.completions.create(
-                        model=MODEL,
-                        messages=messages,
-                        max_completion_tokens=1024
-                    )
+                st.markdown(question)
 
-                    answer = (
-                        response.choices[0]
-                        .message.content
-                    )
+            # Generate AI response
 
-                st.chat_message(
-                    "assistant"
-                ).write(answer)
+            with st.chat_message("assistant"):
 
-                st.session_state.history.extend([
-                    {
-                        "role": "user",
-                        "content": user_query
-                    },
-                    {
-                        "role": "assistant",
-                        "content": answer
-                    }
-                ])
+                with st.spinner(
+                    "AI is thinking..."
+                ):
 
-                st.session_state.history = (
-                    st.session_state.history[
-                        -MAX_HISTORY_MESSAGES:
-                    ]
-                )
+                    try:
 
-            except Exception as e:
+                        image_keywords = [
+                            "image", "images", "picture", "pictures",
+                            "photo", "photos", "show me", "display",
+                            "give me"
+                        ]
 
-                st.error(f"Groq API Error: {e}")
+                        is_image_request = any(
+                            word in question.lower()
+                            for word in image_keywords
+                        )
+
+                        if is_image_request:
+                            answer = "Here are the images you requested."
+                            sources = []
+                        else:
+                            answer, sources = rag_chatbot(
+                                question,
+                                collection,
+                                chunks
+                            )
+
+                        st.markdown(answer)
+
+                        # IMAGE SEARCH AND DISPLAY
+
+                        if is_image_request:
+
+                            image_results = search_images(question)
+
+                            image_urls = []
+
+                            for img in image_results:
+                                if isinstance(img, str):
+                                    image_urls.append(img)
+                                elif isinstance(img, dict):
+                                    url = img.get("url") or img.get("image_url")
+                                    if url:
+                                        image_urls.append(url)
+
+                            if image_urls:
+                                st.markdown("### 🖼️ Related Images")
+                                st.image(image_urls[:6], use_container_width=True)
+                            else:
+                                st.info("No images found. Please try another search.")
+
+                        st.caption(
+                            "📄 Sources: "
+                            + ", ".join(sources)
+                        )
+
+                        assistant_timestamp = datetime.now().strftime("%d-%m-%Y %I:%M %p")
+
+                        st.session_state.messages.append({
+                            "role": "assistant",
+                            "content": answer,
+                            "timestamp": assistant_timestamp,
+                            "sources": sources
+                        })
+
+                        save_chat_message(
+                            st.session_state.active_chat_id,
+                            "assistant",
+                            answer,
+                            assistant_timestamp
+                        )
+
+                    except Exception as e:
+
+                        st.error(
+                            f"Unable to generate answer: {e}"
+                        )
+
+        # ==========================================
+        # 15. FOOTER
+        # ==========================================
+
+        st.markdown("""
+        <div class="footer">
+            AI · Built with RAG, FAISS & Groq
+        </div>
+        """, unsafe_allow_html=True)
+
+    except Exception as e:
+
+        st.error(
+            f"Document processing error: {e}"
+        )
+
+
+# ==========================================
+# 16. WELCOME SCREEN
+# ==========================================
 
 else:
 
-    st.info(
-        "Upload and process a PDF to start chatting."
+    st.markdown("""
+    <div style="
+        background: linear-gradient(
+            135deg,
+            #1B2B28,
+            #223630
+        );
+        border: 1px solid #426257;
+        border-radius: 20px;
+        padding: 38px;
+        margin-top: 25px;
+    ">
+
+        <div style="
+            font-size: 42px;
+            color: #65D6B0;
+        ">
+            ✦
+        </div>
+
+        <h2 style="
+            color: #F4F7F4;
+            font-size: 30px;
+        ">
+            Welcome to AI
+        </h2>
+
+        <p style="
+            color: #B8C9C2;
+            font-size: 16px;
+        ">
+            Your documents. Your questions.
+            Intelligent answers.
+        </p>
+
+        <p style="
+            color: #F4F7F4;
+            font-size: 14px;
+            line-height: 1.8;
+        ">
+            Upload your PDF, Word or text files using
+            the document library in the sidebar.
+            AI will process your documents and
+            allow you to interact with them.
+        </p>
+
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.markdown("### ✨ What You Can Do")
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+
+        st.markdown("""
+        **📄 Upload Documents**
+
+        Upload PDF, DOCX and TXT files.
+        """)
+
+    with col2:
+
+        st.markdown("""
+        **🔍 Smart Retrieval**
+
+        Retrieve relevant information using AI embeddings.
+        """)
+
+    with col3:
+
+        st.markdown("""
+        **💬 Ask Questions**
+
+        Get document-based answers powered by Groq.
+        """)
+
+    st.markdown("""
+    <div class="footer">
+        AI · Intelligent Document Assistant
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ==========================================
+    # GENERAL AI CHAT
+    # ==========================================
+
+    st.markdown("### 💬 Chat with AI")
+
+    st.caption(
+        "Ask general questions and get answers "
+        "using real-time internet search."
     )
+
+    # Display chat history
+
+    for message in st.session_state.messages:
+
+        with st.chat_message(message["role"]):
+
+            st.markdown(message["content"])
+
+            if message.get("timestamp"):
+                st.caption("🕒 " + message["timestamp"])
+
+            if message.get("sources"):
+
+                st.markdown("**🔗 References:**")
+
+                for source in message["sources"]:
+
+                    st.markdown(
+                        f"- [{source['title']}]({source['url']})"
+                    )
+
+    # General question input
+
+    question = st.chat_input(
+        "Ask anything..."
+    )
+
+    if question:
+
+        user_timestamp = datetime.now().strftime("%d-%m-%Y %I:%M %p")
+
+        st.session_state.messages.append({
+            "role": "user",
+            "content": question,
+            "timestamp": user_timestamp
+        })
+
+        save_chat_message(
+            st.session_state.active_chat_id,
+            "user",
+            question,
+            user_timestamp
+        )
+
+        if len(st.session_state.messages) == 1:
+            update_chat_title(
+                st.session_state.active_chat_id,
+                question[:35]
+            )
+
+        with st.chat_message("user"):
+            st.markdown(question)
+
+        with st.chat_message("assistant"):
+
+            with st.spinner("AI is researching..."):
+
+                try:
+                    image_keywords = [
+                        "image", "images", "picture", "pictures",
+                        "photo", "photos", "show me", "display",
+                        "give me"
+                    ]
+
+                    is_image_request = any(
+                        word in question.lower()
+                        for word in image_keywords
+                    )
+
+                    if is_image_request:
+
+                        image_results = search_images(question)
+
+                        image_urls = []
+
+                        for img in image_results:
+                            if isinstance(img, str):
+                                image_urls.append(img)
+                            elif isinstance(img, dict):
+                                url = img.get("url") or img.get("image_url")
+                                if url:
+                                    image_urls.append(url)
+
+                        answer = "Here are the images you requested."
+                        sources = []
+
+                        st.markdown(answer)
+
+                        if image_urls:
+                            st.markdown("### 🖼️ Related Images")
+                            st.image(image_urls[:6], use_container_width=True)
+                        else:
+                            st.info("No images found. Please try another search.")
+
+                    else:
+                        greetings = ["hi", "hello", "hey", "bye", "goodbye", "good night"]
+                        user_input = question.strip().lower().rstrip("!?. ")
+
+                        if user_input in greetings:
+                            if user_input in ["bye", "goodbye", "good night"]:
+                                answer = "Goodbye! Have a great day!"
+                            else:
+                                answer = "Hello! How can I help you?"
+
+                            sources = []
+
+                        else:
+                            answer, sources = web_chatbot(question)
+
+                        st.markdown(answer)
+
+                        if sources:
+                            st.markdown("**🔗 References:**")
+
+                            for source in sources:
+                                st.markdown(
+                                    f"- [{source['title']}]({source['url']})"
+                                )
+
+                    assistant_timestamp = datetime.now().strftime("%d-%m-%Y %I:%M %p")
+
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": answer,
+                        "timestamp": assistant_timestamp,
+                        "sources": sources
+                    })
+
+                    save_chat_message(
+                        st.session_state.active_chat_id,
+                        "assistant",
+                        answer,
+                        assistant_timestamp
+                    )
+
+                except Exception as e:
+                    st.exception(e)
